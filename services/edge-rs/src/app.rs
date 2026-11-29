@@ -12,6 +12,7 @@ use crate::reload::{self, Check, Loaded};
 use crate::routes::{load_routes, timed_sprouts, Routes};
 use crate::sidecar::{EndpointCache, Sidecar};
 use crate::util::now_ms;
+use crate::websocket::{WsLimits, WS_MAX_SOCKETS};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
@@ -83,6 +84,8 @@ pub struct App {
     pub fresh_client: UpstreamClient,
     pub shutdown: watch::Sender<bool>,
     pub in_flight: Arc<InFlight>,
+    /// Relayed WebSockets: the process budget and the per-app and per-client caps.
+    pub ws: WsLimits,
 }
 
 /// Read and parse a route snapshot, with what is needed to notice the next change to it.
@@ -121,6 +124,7 @@ impl App {
         let cache =
             (cfg.cache_enabled && cfg.backend.is_none()).then(|| Mutex::new(EdgeCache::default()));
         let backend = Backend::new(&cfg);
+        let ws = WsLimits::new(WS_MAX_SOCKETS, cfg.ws_max_per_app, cfg.ws_max_per_ip);
         Arc::new(App {
             cfg,
             routes: RwLock::new(Arc::new(routes)),
@@ -136,6 +140,7 @@ impl App {
             fresh_client: build_client(false),
             shutdown: watch::channel(false).0,
             in_flight: Arc::new(InFlight::default()),
+            ws,
         })
     }
 

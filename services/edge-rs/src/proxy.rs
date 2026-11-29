@@ -17,7 +17,7 @@ use crate::util::{
 };
 use crate::websocket::{
     accept_key_for, connect_upstream, is_websocket_upgrade, offered_protocols, relay,
-    server_config, try_socket_slot, WS_CONNECT_TIMEOUT,
+    server_config, WsRefusal, WS_CONNECT_TIMEOUT,
 };
 use bytes::Bytes;
 use http_body_util::BodyExt;
@@ -27,6 +27,7 @@ use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
 use std::convert::Infallible;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -41,6 +42,87 @@ pub(crate) const INTERNAL_REQUEST_HEADERS: [&str; 4] = [
     "x-sb-url",
 ];
 const TEXT: &str = "text/plain;charset=utf-8";
+
+/// The address a request came from. A peer on loopback is a proxy on this host (Caddy), which puts the
+/// address it saw last in `X-Forwarded-For`: that one is taken, never an earlier entry a client wrote.
+/// Any other peer is the client.
+pub(crate) fn client_ip(peer: IpAddr, headers: &HeaderMap) -> IpAddr {
+    let peer = peer.to_canonical();
+    if !peer.is_loopback() {
+        return peer;
+    }
+    let seen = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .next_back()
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.rsplit(',').next())
+        .and_then(|v| v.trim().parse::<IpAddr>().ok())
+        .map(|ip| ip.to_canonical());
+    seen.unwrap_or_else(|| {
+        note_xff_fallback();
+        peer
+    })
+}
+
+/// Proxy-set headers are believed only from a peer on this host, and only when the operator turned them on.
+pub(crate) fn trusts_proxy_headers(configured: bool, peer: IpAddr) -> bool {
+    configured && peer.to_canonical().is_loopback()
+}
+
+/// The key a Host is counted under when no route names the app: the name without a trailing dot (`app.example.` is `app.example`).
+fn host_app_key(host: &str) -> String {
+    host.trim_end_matches('.').to_string()
+}
+
+/// Requests from a loopback peer whose `X-Forwarded-For` was missing or unusable, so the client was taken to be the peer itself.
+static XFF_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+/// Count one such request, and say so on stderr for the first and then every 1024th (a proxy that stopped sending the header puts every client in one bucket).
+fn note_xff_fallback() {
+    let n = XFF_FALLBACKS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 || n.is_multiple_of(1024) {
+        eprintln!("x-forwarded-for from a loopback peer was missing or unusable; counted the peer itself ({n} so far)");
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn xff_fallbacks() -> u64 {
+    XFF_FALLBACKS.load(Ordering::Relaxed)
+}
+
+/// Request headers only the platform may set toward a sprout: Cloudflare's (`cf-*`), the client-address
+/// ones apps trust (`true-client-ip`, `x-real-ip`) and the edge's own `x-sb-*`. On Cloudflare the first
+/// kind is authoritative, so a sprout that trusts it must not get a client's value. With `trust_proxy` the
+/// three TLS facts a proxy on this host sets pass.
+fn is_platform_header(name: &HeaderName, trust_proxy: bool) -> bool {
+    let n = name.as_str();
+    if n.starts_with("cf-") || n == "true-client-ip" || n == "x-real-ip" {
+        return true;
+    }
+    n.starts_with("x-sb-")
+        && !(trust_proxy
+            && matches!(
+                n,
+                "x-sb-http-protocol" | "x-sb-tls-version" | "x-sb-tls-cipher"
+            ))
+}
+
+/// Remove what a client wrote of the headers above and say who the client is, as Cloudflare does
+/// (`cf-connecting-ip`). Run before `vouch`: the edge's own headers are added after.
+pub(crate) fn scrub_client_headers(headers: &mut HeaderMap, client: IpAddr, trust_proxy: bool) {
+    let forged: Vec<HeaderName> = headers
+        .keys()
+        .filter(|name| is_platform_header(name, trust_proxy))
+        .cloned()
+        .collect();
+    for name in forged {
+        headers.remove(name);
+    }
+    if let Ok(v) = HeaderValue::from_str(&client.to_string()) {
+        headers.insert("cf-connecting-ip", v);
+    }
+}
 
 /// The cold-start fields of the request that triggered a spawn.
 #[derive(Clone)]
@@ -78,6 +160,10 @@ pub(crate) struct ReqCtx {
     pub(crate) method: Method,
     pub(crate) req_bytes: f64,
     pub(crate) path: Option<String>,
+    /// Who sent the request (`client_ip`).
+    pub(crate) client: IpAddr,
+    /// The proxy-set TLS facts may pass: `SPROUTBOAT_EDGE_TRUST_PROXY_HEADERS=on` AND the peer is on loopback (a proxy on this host). A remote peer never is.
+    pub(crate) trust_proxy: bool,
 }
 
 impl ReqCtx {
@@ -417,6 +503,8 @@ async fn handle_request(
         method: req.method().clone(),
         req_bytes,
         path: Some(pathname.chars().take(512).collect()),
+        client: client_ip(peer, req.headers()),
+        trust_proxy: trusts_proxy_headers(app.cfg.trust_proxy_headers, peer),
     };
 
     if let Err(error) = app.refresh_routes().await {
@@ -724,6 +812,7 @@ async fn handle_request(
         for name in INTERNAL_REQUEST_HEADERS {
             forwarded.remove(name);
         }
+        scrub_client_headers(&mut forwarded, c.client, c.trust_proxy);
         vouch(
             &mut forwarded,
             binding_call,
@@ -868,6 +957,7 @@ pub(crate) async fn forward_to_backend(
         for name in INTERNAL_REQUEST_HEADERS {
             forwarded.remove(name);
         }
+        scrub_client_headers(&mut forwarded, c.client, c.trust_proxy);
         return websocket(
             &c,
             ctl,
@@ -969,8 +1059,15 @@ async fn websocket(
     let Some(accept) = accept_key_for(req.headers()) else {
         return refusal(400, "WebSocket upgrade failed");
     };
-    let Some(slot) = try_socket_slot() else {
-        return refusal(503, "too many open WebSockets");
+    let app_key = target
+        .route
+        .as_ref()
+        .map_or_else(|| host_app_key(&c.host), |r| r.key.clone());
+    let slot = match app.ws.take(&app_key, c.client) {
+        Ok(slot) => slot,
+        Err(WsRefusal::Total) => return refusal(503, "too many open WebSockets"),
+        Err(WsRefusal::App) => return refusal(429, "too many open WebSockets for this app"),
+        Err(WsRefusal::Ip) => return refusal(429, "too many open WebSockets from this address"),
     };
     let upstream = match connect_upstream(
         &authority,
@@ -1053,6 +1150,8 @@ fn upstream_request_headers(
     binding_call: bool,
     edge_token: Option<&str>,
     caller_url: Option<&HeaderValue>,
+    client: IpAddr,
+    trust_proxy: bool,
 ) -> HeaderMap {
     let mut out = HeaderMap::with_capacity(original.len() + 3);
     let bodyless = method == Method::GET || method == Method::HEAD;
@@ -1066,6 +1165,7 @@ fn upstream_request_headers(
         }
         out.append(name.clone(), value.clone());
     }
+    scrub_client_headers(&mut out, client, trust_proxy);
     vouch(&mut out, binding_call, edge_token, caller_url);
     out
 }
@@ -1115,6 +1215,8 @@ async fn proxy_http(
             binding_call,
             target.edge_token.as_deref(),
             caller_url.as_ref(),
+            c.client,
+            c.trust_proxy,
         );
         let uri: Uri = match format!("{}{}", target.base, path_and_query).parse() {
             Ok(u) => u,
@@ -1794,5 +1896,193 @@ mod stale_pool_tests {
         }
         // a failed connect is not a stale pooled connection
         assert!(!stale_pool_retry(&Method::GET, true, &boom));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.append(
+                HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        h
+    }
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn the_client_is_the_peer_unless_the_peer_is_a_proxy_on_this_host() {
+        let spoof = headers(&[("x-forwarded-for", "6.6.6.6")]);
+        // a remote peer is the client, whatever it writes
+        assert_eq!(client_ip(ip("203.0.113.9"), &spoof), ip("203.0.113.9"));
+        // a loopback peer (Caddy) reports the address it saw last; what the client wrote before it is ignored
+        let chain = headers(&[("x-forwarded-for", "6.6.6.6, 198.51.100.4")]);
+        assert_eq!(client_ip(ip("127.0.0.1"), &chain), ip("198.51.100.4"));
+        assert_eq!(
+            client_ip(ip("::ffff:127.0.0.1"), &chain),
+            ip("198.51.100.4")
+        );
+        let two = headers(&[
+            ("x-forwarded-for", "6.6.6.6"),
+            ("x-forwarded-for", "2001:db8::1"),
+        ]);
+        assert_eq!(client_ip(ip("::1"), &two), ip("2001:db8::1"));
+        // nothing usable: the loopback peer itself
+        assert_eq!(
+            client_ip(ip("127.0.0.1"), &HeaderMap::new()),
+            ip("127.0.0.1")
+        );
+        assert_eq!(
+            client_ip(
+                ip("127.0.0.1"),
+                &headers(&[("x-forwarded-for", "not-an-ip")])
+            ),
+            ip("127.0.0.1")
+        );
+    }
+
+    #[test]
+    fn proxy_headers_are_believed_only_from_a_peer_on_this_host() {
+        assert!(trusts_proxy_headers(true, ip("127.0.0.1")));
+        assert!(trusts_proxy_headers(true, ip("::1")));
+        assert!(trusts_proxy_headers(true, ip("::ffff:127.0.0.1")));
+        assert!(!trusts_proxy_headers(true, ip("203.0.113.9")));
+        assert!(!trusts_proxy_headers(false, ip("127.0.0.1")));
+    }
+
+    #[test]
+    fn the_per_app_key_of_a_host_has_no_trailing_dot() {
+        assert_eq!(host_app_key("app.example."), "app.example");
+        assert_eq!(host_app_key("app.example"), "app.example");
+        assert_eq!(host_app_key("app.example.."), "app.example");
+    }
+
+    #[test]
+    fn a_loopback_peer_without_a_usable_forwarded_address_is_counted() {
+        let before = xff_fallbacks();
+        let _ = client_ip(ip("127.0.0.1"), &HeaderMap::new());
+        let _ = client_ip(ip("127.0.0.1"), &headers(&[("x-forwarded-for", "nope")]));
+        // a good chain, and a remote peer, do not count (other tests may add to the counter: at least two more)
+        let _ = client_ip(
+            ip("127.0.0.1"),
+            &headers(&[("x-forwarded-for", "198.51.100.4")]),
+        );
+        let _ = client_ip(ip("203.0.113.9"), &HeaderMap::new());
+        assert!(xff_fallbacks() >= before + 2);
+    }
+
+    #[test]
+    fn a_clients_platform_headers_never_reach_the_sprout() {
+        let original = headers(&[
+            ("host", "app.example"),
+            ("cf-connecting-ip", "6.6.6.6"),
+            ("CF-IPCountry", "XX"),
+            ("cf-ray", "1"),
+            ("true-client-ip", "6.6.6.6"),
+            ("x-real-ip", "6.6.6.6"),
+            ("x-sb-tls-version", "TLSv1.3"),
+            ("x-sb-tls-cipher", "FAKE"),
+            ("x-sb-http-protocol", "HTTP/3"),
+            ("x-sb-edge-secret", "guess"),
+            ("x-sb-binding-call", "1"),
+            ("x-sb-url", "https://evil.example/"),
+            ("x-sb-anything-else", "1"),
+            ("x-forwarded-for", "6.6.6.6"),
+            ("cookie", "s=1"),
+            ("authorization", "Bearer t"),
+        ]);
+        let out = upstream_request_headers(
+            &original,
+            &Method::GET,
+            false,
+            None,
+            None,
+            ip("198.51.100.4"),
+            false,
+        );
+        let mut names: Vec<&str> = out.keys().map(|n| n.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "authorization",
+                "cf-connecting-ip",
+                "cookie",
+                "host",
+                "x-forwarded-for"
+            ]
+        );
+        // the address is the edge's, not the one the client wrote
+        assert_eq!(out.get("cf-connecting-ip").unwrap(), "198.51.100.4");
+    }
+
+    #[test]
+    fn a_proxy_on_this_host_may_vouch_for_the_tls_facts_only_when_trusted() {
+        let original = headers(&[
+            ("x-sb-tls-version", "TLSv1.3"),
+            ("x-sb-tls-cipher", "TLS_AES_128_GCM_SHA256"),
+            ("x-sb-http-protocol", "HTTP/2.0"),
+            ("x-sb-url", "https://evil.example/"),
+            ("cf-ray", "1"),
+        ]);
+        let get = |trust| {
+            upstream_request_headers(
+                &original,
+                &Method::GET,
+                false,
+                None,
+                None,
+                ip("198.51.100.4"),
+                trust,
+            )
+        };
+        assert!(get(false).get("x-sb-tls-version").is_none());
+        let trusted = get(true);
+        assert_eq!(trusted.get("x-sb-tls-version").unwrap(), "TLSv1.3");
+        assert_eq!(trusted.get("x-sb-http-protocol").unwrap(), "HTTP/2.0");
+        // everything else stays refused
+        assert!(trusted.get("x-sb-url").is_none() && trusted.get("cf-ray").is_none());
+    }
+
+    #[test]
+    fn a_verified_binding_call_is_still_vouched_for_by_the_edge() {
+        let original = headers(&[
+            ("x-sb-edge-secret", "s"),
+            ("x-sb-url", "https://caller.example/"),
+        ]);
+        let url = HeaderValue::from_static("https://caller.example/");
+        let out = upstream_request_headers(
+            &original,
+            &Method::POST,
+            true,
+            Some("tok"),
+            Some(&url),
+            ip("127.0.0.1"),
+            false,
+        );
+        assert_eq!(out.get("x-sb-binding-call").unwrap(), "1");
+        assert_eq!(out.get("x-sb-edge-token").unwrap(), "tok");
+        assert_eq!(out.get("x-sb-url").unwrap(), "https://caller.example/");
+        assert!(out.get("x-sb-edge-secret").is_none());
+    }
+
+    #[test]
+    fn websocket_handshakes_are_scrubbed_the_same_way() {
+        let mut forwarded = headers(&[
+            ("cf-connecting-ip", "6.6.6.6"),
+            ("x-real-ip", "6.6.6.6"),
+            ("x-sb-tls-version", "x"),
+        ]);
+        scrub_client_headers(&mut forwarded, ip("198.51.100.4"), false);
+        assert_eq!(forwarded.len(), 1);
+        assert_eq!(forwarded.get("cf-connecting-ip").unwrap(), "198.51.100.4");
     }
 }
