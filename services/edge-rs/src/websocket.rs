@@ -10,7 +10,9 @@ use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use hyper::header::{HeaderMap, HeaderName};
 use hyper::Method;
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -28,18 +30,93 @@ pub const WS_MAX_PAYLOAD: usize = 4 * 1024 * 1024;
 /// Relayed sockets open at once, process-wide.
 pub const WS_MAX_SOCKETS: usize = 2048;
 
-fn socket_slots() -> &'static Arc<Semaphore> {
-    static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    SLOTS.get_or_init(|| Arc::new(Semaphore::new(WS_MAX_SOCKETS)))
+#[derive(Default)]
+struct Counts {
+    apps: HashMap<String, usize>,
+    ips: HashMap<IpAddr, usize>,
 }
 
-/// A slot for one more relayed socket, or `None` when the process is at its limit.
-pub fn try_socket_slot() -> Option<OwnedSemaphorePermit> {
-    take_slot(socket_slots())
+/// Why a socket was not given a slot.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum WsRefusal {
+    /// The process is at its limit.
+    Total,
+    /// This app holds as many as it may.
+    App,
+    /// This client address holds as many as it may.
+    Ip,
 }
 
-fn take_slot(slots: &Arc<Semaphore>) -> Option<OwnedSemaphorePermit> {
-    slots.clone().try_acquire_owned().ok()
+/// Who holds the relayed sockets: a process-wide budget, and a count per app and per client
+/// address, so one app or one client cannot take every slot. A limit of 0 is off.
+pub struct WsLimits {
+    total: Arc<Semaphore>,
+    counts: Arc<Mutex<Counts>>,
+    per_app: usize,
+    per_ip: usize,
+}
+
+/// One relayed socket's place; the counts are given back when it drops.
+pub struct WsSlot {
+    _permit: OwnedSemaphorePermit,
+    counts: Arc<Mutex<Counts>>,
+    app: String,
+    ip: IpAddr,
+}
+
+impl WsLimits {
+    pub fn new(total: usize, per_app: usize, per_ip: usize) -> WsLimits {
+        WsLimits {
+            total: Arc::new(Semaphore::new(total)),
+            counts: Arc::new(Mutex::new(Counts::default())),
+            per_app,
+            per_ip,
+        }
+    }
+
+    /// A slot for one more socket of `app` from `ip`. The client and app caps are asked first, so a
+    /// flood from one address is told so before the shared budget is touched.
+    pub fn take(&self, app: &str, ip: IpAddr) -> Result<WsSlot, WsRefusal> {
+        let ip = ip.to_canonical();
+        let mut counts = crate::app::lock(&self.counts);
+        if self.per_ip > 0 && counts.ips.get(&ip).copied().unwrap_or(0) >= self.per_ip {
+            return Err(WsRefusal::Ip);
+        }
+        if self.per_app > 0 && counts.apps.get(app).copied().unwrap_or(0) >= self.per_app {
+            return Err(WsRefusal::App);
+        }
+        let permit = self
+            .total
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| WsRefusal::Total)?;
+        *counts.ips.entry(ip).or_insert(0) += 1;
+        *counts.apps.entry(app.to_string()).or_insert(0) += 1;
+        Ok(WsSlot {
+            _permit: permit,
+            counts: self.counts.clone(),
+            app: app.to_string(),
+            ip,
+        })
+    }
+}
+
+impl Drop for WsSlot {
+    fn drop(&mut self) {
+        let mut counts = crate::app::lock(&self.counts);
+        if let Some(n) = counts.ips.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                counts.ips.remove(&self.ip);
+            }
+        }
+        if let Some(n) = counts.apps.get_mut(&self.app) {
+            *n -= 1;
+            if *n == 0 {
+                counts.apps.remove(&self.app);
+            }
+        }
+    }
 }
 /// How long the sprout has to accept the socket.
 pub const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -468,15 +545,79 @@ mod tests {
         );
     }
 
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
     #[test]
     fn socket_slots_run_out() {
-        let slots = Arc::new(Semaphore::new(2));
-        let a = take_slot(&slots);
-        let b = take_slot(&slots);
-        assert!(a.is_some() && b.is_some());
-        assert!(take_slot(&slots).is_none());
+        let limits = WsLimits::new(2, 0, 0);
+        let a = limits.take("a", ip("10.0.0.1"));
+        let b = limits.take("b", ip("10.0.0.2"));
+        assert!(a.is_ok() && b.is_ok());
+        assert_eq!(
+            limits.take("c", ip("10.0.0.3")).err(),
+            Some(WsRefusal::Total)
+        );
         drop(a);
-        assert!(take_slot(&slots).is_some());
+        assert!(limits.take("c", ip("10.0.0.3")).is_ok());
+    }
+
+    #[test]
+    fn one_app_cannot_take_every_slot() {
+        let limits = WsLimits::new(10, 3, 0);
+        let held: Vec<_> = (0..3)
+            .map(|i| limits.take("busy", ip(&format!("10.0.0.{i}"))).unwrap())
+            .collect();
+        assert_eq!(
+            limits.take("busy", ip("10.0.1.1")).err(),
+            Some(WsRefusal::App)
+        );
+        // another app still gets in, and a freed slot of the busy one is usable again
+        assert!(limits.take("quiet", ip("10.0.1.1")).is_ok());
+        drop(held);
+        assert!(limits.take("busy", ip("10.0.1.1")).is_ok());
+    }
+
+    #[test]
+    fn one_client_cannot_take_every_slot_across_apps() {
+        let limits = WsLimits::new(100, 0, 2);
+        let a = limits.take("one", ip("192.0.2.7")).unwrap();
+        let _b = limits.take("two", ip("192.0.2.7")).unwrap();
+        assert_eq!(
+            limits.take("three", ip("192.0.2.7")).err(),
+            Some(WsRefusal::Ip)
+        );
+        // an IPv4-mapped IPv6 address is the same client
+        assert_eq!(
+            limits.take("three", ip("::ffff:192.0.2.7")).err(),
+            Some(WsRefusal::Ip)
+        );
+        assert!(limits.take("three", ip("192.0.2.8")).is_ok());
+        drop(a);
+        assert!(limits.take("three", ip("192.0.2.7")).is_ok());
+    }
+
+    #[test]
+    fn a_refused_socket_takes_nothing_and_counts_are_given_back() {
+        let limits = WsLimits::new(1, 5, 5);
+        let a = limits.take("a", ip("10.0.0.1")).unwrap();
+        assert_eq!(
+            limits.take("a", ip("10.0.0.1")).err(),
+            Some(WsRefusal::Total)
+        );
+        drop(a);
+        let c = crate::app::lock(&limits.counts);
+        assert!(c.apps.is_empty() && c.ips.is_empty());
+    }
+
+    #[test]
+    fn limits_of_zero_are_off() {
+        let limits = WsLimits::new(1000, 0, 0);
+        let held: Vec<_> = (0..500)
+            .map(|_| limits.take("a", ip("10.0.0.1")).unwrap())
+            .collect();
+        assert_eq!(held.len(), 500);
     }
 
     #[test]

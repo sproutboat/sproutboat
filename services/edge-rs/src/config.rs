@@ -31,6 +31,13 @@ pub struct Config {
     /// Backend mode: compress compressible responses (`br`, `gzip`) for clients that accept it.
     /// On by default; `SPROUTBOAT_EDGE_COMPRESS=off` turns it off. Always false in Community mode.
     pub compress: bool,
+    /// Relayed WebSockets one app (route, or Host in backend mode) may hold at once. 0 is off.
+    pub ws_max_per_app: usize,
+    /// Relayed WebSockets one client address may hold at once, over all apps. 0 is off.
+    pub ws_max_per_ip: usize,
+    /// `SPROUTBOAT_EDGE_TRUST_PROXY_HEADERS=on`: a proxy on this host (Caddy) sets `x-sb-http-protocol`,
+    /// `x-sb-tls-version` and `x-sb-tls-cipher`, and they pass to the sprout. Off (the default): a client's own are removed.
+    pub trust_proxy_headers: bool,
 }
 
 /// A non-negative whole number; unset, empty and garbage fall back, and an explicit 0 stays 0.
@@ -159,6 +166,10 @@ impl Config {
             activation_dir: env_or_empty(&get, "SPROUTBOAT_ACTIVATION_DIR"),
             backend,
             compress,
+            ws_max_per_app: bytes_or(&get, "SPROUTBOAT_WS_MAX_PER_APP", 256) as usize,
+            ws_max_per_ip: bytes_or(&get, "SPROUTBOAT_WS_MAX_PER_IP", 64) as usize,
+            trust_proxy_headers: get("SPROUTBOAT_EDGE_TRUST_PROXY_HEADERS").as_deref()
+                == Some("on"),
             apps_domain,
             asset_cache_bytes: bytes_or(&get, "SPROUTBOAT_ASSET_CACHE_BYTES", 64 * 1024 * 1024),
             asset_cache_entry_bytes: bytes_or(
@@ -192,6 +203,8 @@ mod tests {
         assert_eq!(c.max_body_bytes, 5.0 * 1024.0 * 1024.0 * 1024.0);
         assert_eq!(c.response_max_bytes, 512.0 * 1024.0 * 1024.0);
         assert!(c.cache_enabled);
+        assert_eq!((c.ws_max_per_app, c.ws_max_per_ip), (256, 64));
+        assert!(!c.trust_proxy_headers);
         assert_eq!(c.deployment_domain, "sproutboat.local");
         assert_eq!(c.dashboard_url, "https://dashboard.sproutboat.local");
         assert!(c.routes_path.is_absolute() && c.routes_path.ends_with("routes.json"));

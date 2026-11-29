@@ -1155,7 +1155,14 @@ mod tests {
                             names.join(",")
                         );
                         // x-test-cookies: "a=1|b=2" is answered as one Set-Cookie line each
-                        let mut res = Response::builder().header("x-backend", "1");
+                        let mut res = Response::builder().header("x-backend", "1").header(
+                            "x-seen-cf-ip",
+                            parts
+                                .headers
+                                .get("cf-connecting-ip")
+                                .and_then(|h| h.to_str().ok())
+                                .unwrap_or("none"),
+                        );
                         if let Some(lines) = parts.headers.get("x-test-cookies") {
                             for line in lines.to_str().unwrap_or("").split('|') {
                                 res = res.header("set-cookie", line);
@@ -1826,5 +1833,138 @@ mod tests {
             .unwrap()
             .assets_for("new.test", "/")
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn a_clients_platform_headers_are_replaced_on_the_way_to_the_backend() {
+        let backend = echo_backend().await;
+        let edge = start_edge(backend, &[]).await;
+        let r = send(
+            edge.addr,
+            "GET",
+            "/api/x",
+            "main.test",
+            &[
+                ("cf-connecting-ip", "6.6.6.6"),
+                ("cf-ipcountry", "XX"),
+                ("true-client-ip", "6.6.6.6"),
+                ("x-real-ip", "6.6.6.6"),
+                ("x-sb-tls-version", "TLSv1.3"),
+                ("x-sb-tls-cipher", "FAKE"),
+                ("x-sb-http-protocol", "HTTP/3"),
+                ("x-forwarded-for", "6.6.6.6, 198.51.100.4"),
+            ],
+            "",
+        )
+        .await;
+        assert_eq!(r.status, 200);
+        // what the backend saw is the address the proxy on this host reported, not the client's word
+        assert_eq!(r.h("x-seen-cf-ip"), Some("198.51.100.4"));
+        let seen = r.text();
+        for gone in ["cf-ipcountry", "true-client-ip", "x-real-ip", "x-sb-"] {
+            assert!(!seen.contains(gone), "{gone} reached the backend: {seen}");
+        }
+        // and with SPROUTBOAT_EDGE_TRUST_PROXY_HEADERS=on the TLS facts a proxy on this host sets pass
+        let trusting = start_edge(
+            backend,
+            &[("SPROUTBOAT_EDGE_TRUST_PROXY_HEADERS", "on".into())],
+        )
+        .await;
+        let r = send(
+            trusting.addr,
+            "GET",
+            "/api/x",
+            "main.test",
+            &[
+                ("x-sb-tls-version", "TLSv1.3"),
+                ("x-sb-url", "https://evil.example/"),
+            ],
+            "",
+        )
+        .await;
+        let seen = r.text();
+        assert!(
+            seen.contains("x-sb-tls-version") && !seen.contains("x-sb-url"),
+            "{seen}"
+        );
+    }
+
+    /// A backend that accepts every WebSocket and keeps it open until the client closes.
+    async fn ws_backend() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    use futures_util::StreamExt;
+                    if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                        while let Some(Ok(_)) = ws.next().await {}
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    /// An upgrade request through the edge; the status line of the answer and the open socket.
+    async fn upgrade(edge: SocketAddr, host: &str, forwarded_for: &str) -> (u16, TcpStream) {
+        let mut stream = TcpStream::connect(edge).await.unwrap();
+        let req = format!(
+            "GET /ws HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nX-Forwarded-For: {forwarded_for}\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if stream.read(&mut byte).await.unwrap() == 0 {
+                break;
+            }
+            head.push(byte[0]);
+        }
+        let status = String::from_utf8_lossy(&head)
+            .split(' ')
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        (status, stream)
+    }
+
+    #[tokio::test]
+    async fn websockets_are_capped_per_client_and_per_app() {
+        let backend = ws_backend().await;
+        let edge = start_edge(
+            backend,
+            &[
+                ("SPROUTBOAT_WS_MAX_PER_IP", "2".into()),
+                ("SPROUTBOAT_WS_MAX_PER_APP", "3".into()),
+            ],
+        )
+        .await;
+        // one client (the address the proxy reports) gets two, the third is told to slow down
+        let (a, a_sock) = upgrade(edge.addr, "main.test", "198.51.100.1").await;
+        let (b, _b_sock) = upgrade(edge.addr, "main.test", "198.51.100.1").await;
+        let (c, _) = upgrade(edge.addr, "main.test", "198.51.100.1").await;
+        assert_eq!((a, b, c), (101, 101, 429));
+        // other clients are not affected, until the app itself holds 3
+        let (d, _d_sock) = upgrade(edge.addr, "main.test", "198.51.100.2").await;
+        let (e, _) = upgrade(edge.addr, "main.test", "198.51.100.3").await;
+        assert_eq!((d, e), (101, 429));
+        // another app has its own count
+        let (f, _f_sock) = upgrade(edge.addr, "spa.test", "198.51.100.3").await;
+        assert_eq!(f, 101);
+        // the first client closes one socket: its slot comes back
+        drop(a_sock);
+        let mut again = 0;
+        for _ in 0..40 {
+            again = upgrade(edge.addr, "main.test", "198.51.100.1").await.0;
+            if again == 101 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(again, 101);
     }
 }
