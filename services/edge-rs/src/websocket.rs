@@ -64,6 +64,19 @@ pub struct WsSlot {
     ip: IpAddr,
 }
 
+/// What one client counts as: an IPv4 address, or an IPv6 /64 (a subscriber gets a whole /64, so each
+/// address in it would be a fresh budget).
+fn client_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => {
+            let mut octets = v6.octets();
+            octets[8..].fill(0);
+            IpAddr::V6(octets.into())
+        }
+        v4 => v4,
+    }
+}
+
 impl WsLimits {
     pub fn new(total: usize, per_app: usize, per_ip: usize) -> WsLimits {
         WsLimits {
@@ -77,7 +90,7 @@ impl WsLimits {
     /// A slot for one more socket of `app` from `ip`. The client and app caps are asked first, so a
     /// flood from one address is told so before the shared budget is touched.
     pub fn take(&self, app: &str, ip: IpAddr) -> Result<WsSlot, WsRefusal> {
-        let ip = ip.to_canonical();
+        let ip = client_key(ip);
         let mut counts = crate::app::lock(&self.counts);
         if self.per_ip > 0 && counts.ips.get(&ip).copied().unwrap_or(0) >= self.per_ip {
             return Err(WsRefusal::Ip);
@@ -596,6 +609,21 @@ mod tests {
         assert!(limits.take("three", ip("192.0.2.8")).is_ok());
         drop(a);
         assert!(limits.take("three", ip("192.0.2.7")).is_ok());
+    }
+
+    #[test]
+    fn an_ipv6_client_counts_by_its_64() {
+        let limits = WsLimits::new(100, 0, 2);
+        let _a = limits.take("one", ip("2001:db8:1:2::1")).unwrap();
+        let _b = limits
+            .take("one", ip("2001:db8:1:2:ffff:ffff:ffff:ffff"))
+            .unwrap();
+        // a third address of the same /64 is the same client; the next /64 is not
+        assert_eq!(
+            limits.take("one", ip("2001:db8:1:2::99")).err(),
+            Some(WsRefusal::Ip)
+        );
+        assert!(limits.take("one", ip("2001:db8:1:3::1")).is_ok());
     }
 
     #[test]
