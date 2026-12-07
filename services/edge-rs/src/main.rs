@@ -11,6 +11,7 @@ mod cache;
 mod compress;
 mod config;
 mod cookie_guard;
+mod health;
 mod idle;
 mod logs;
 mod proxy;
