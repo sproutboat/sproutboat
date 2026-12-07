@@ -2,15 +2,20 @@
 //!
 //! An external prober calls `/healthz` on every box and takes a box out of DNS
 //! when it fails. This module decides that answer, from facts gathered by the
-//! caller: whether the box is draining, whether the local runtime is ready,
-//! how old the fleet view is, and what the last canary round trip through the
+//! caller: whether the box is draining, whether its local runtime can be used
+//! (directly or by forwarding), and what the last canary round trip through the
 //! private network saw. It returns a plain `Verdict`; building the response is
 //! the request path's job.
 //!
 //! The canary exists because a box whose private network is down still runs,
 //! still answers on its public address, and cannot forward a single request. A
-//! ready runtime and a fresh view therefore say nothing on their own: only a
-//! round trip to a peer does.
+//! ready runtime on its own therefore says nothing: only a recent round trip to
+//! a peer does. A canary result with no age, or one older than the caller's
+//! limit, is not evidence of anything either, so it fails like a timeout.
+//!
+//! The view age is carried for the caller but is not part of this answer. An old
+//! view means the edge parks instead of routing (leaders unknown), which is not
+//! by itself a reason to delist the box.
 
 #![allow(dead_code)] // the request path wires these in; until then nothing calls them.
 
@@ -37,10 +42,16 @@ pub struct Inputs {
     pub draining: bool,
     /// The local runtime accepts work.
     pub local_ready: bool,
-    /// Age of the fleet view the edge routes by, `None` when there is none.
+    /// Some work can be forwarded to a peer that leads, so a box whose own
+    /// runtime is restarting can still serve by forwarding.
+    pub forwardable_leader: bool,
+    /// Age of the fleet view, `None` when there is none. Not part of this
+    /// answer; the caller uses it to decide how it routes.
     pub view_age_ms: Option<u64>,
     /// What the canary last saw.
     pub canary: CanaryResult,
+    /// Milliseconds since that result was recorded, `None` when it never was.
+    pub canary_age_ms: Option<u64>,
 }
 
 /// The answer for `/healthz`: status, headers and a short text body.
@@ -51,26 +62,30 @@ pub struct Verdict {
     pub body: &'static str,
 }
 
+/// Age of a wall-clock timestamp in milliseconds; a timestamp in the future
+/// reads as age 0 rather than wrapping around.
+pub fn age_ms(now_ms: u64, written_ms: u64) -> u64 {
+    now_ms.saturating_sub(written_ms)
+}
+
 /// Decides the `/healthz` answer, first match wins.
 ///
 /// Draining comes first so the prober delists a box the moment it stops taking
-/// new work; every other failure means the box cannot serve right now.
-pub fn verdict(i: &Inputs, max_view_age_ms: u64) -> Verdict {
+/// new work. A runtime that is not ready fails only when there is nowhere to
+/// forward: a restart on one box should not delist it while its peers lead.
+pub fn verdict(i: &Inputs, max_canary_age_ms: u64) -> Verdict {
     let mut headers = vec![("cache-control", "no-store"), ("connection", "close")];
+    let canary_failed = match i.canary {
+        CanaryResult::NotConfigured => false,
+        CanaryResult::Failed { .. } | CanaryResult::TimedOut => true,
+        CanaryResult::Ok { .. } => i.canary_age_ms.is_none_or(|age| age > max_canary_age_ms),
+    };
     let (status, body) = if i.draining {
         headers.push(("sb-draining", "1"));
         (503, "draining")
-    } else if !i.local_ready {
-        headers.push(("sb-health", "not-ready"));
+    } else if !i.local_ready && !i.forwardable_leader {
         (503, "not ready")
-    } else if i.view_age_ms.is_none_or(|age_ms| age_ms > max_view_age_ms) {
-        headers.push(("sb-health", "stale-view"));
-        (503, "stale view")
-    } else if matches!(
-        i.canary,
-        CanaryResult::Failed { .. } | CanaryResult::TimedOut
-    ) {
-        headers.push(("sb-health", "canary"));
+    } else if canary_failed {
         (503, "canary failed")
     } else {
         (200, "ok")
@@ -87,7 +102,8 @@ pub fn verdict(i: &Inputs, max_view_age_ms: u64) -> Verdict {
 /// `f` performs the round trip and returns `Err(reason)` when it reached
 /// something that could not answer; the elapsed time becomes `Ok { ms }`. A
 /// round trip slower than `timeout` is `TimedOut` whether or not it eventually
-/// finishes.
+/// finishes. The timeout starts when the future is first polled, so blocking
+/// work done synchronously inside `f` is not covered.
 pub async fn run_canary<F, Fut>(f: F, timeout: Duration) -> CanaryResult
 where
     F: FnOnce() -> Fut,
@@ -107,19 +123,29 @@ where
 ///
 /// The host must be the probe host exactly (any case, any port), and the path
 /// must be `/healthz`: the query is not compared, and `/healthz/` is a
-/// different route.
+/// different route. With no probe host configured, no request is the probe,
+/// not even one with an empty or port-only Host.
 pub fn is_probe_request(host: &str, path: &str, probe_host: &str) -> bool {
-    without_port(host).eq_ignore_ascii_case(without_port(probe_host))
+    let probe = without_port(probe_host);
+    if probe.is_empty() {
+        return false;
+    }
+    without_port(host).eq_ignore_ascii_case(probe)
         && path.split('?').next().unwrap_or(path) == "/healthz"
 }
 
-/// `host` without a trailing `:port`; a bracketed IPv6 literal keeps its brackets.
+/// `host` without a trailing `:port`. A bracketed IPv6 literal keeps its
+/// brackets, and a value with more than one colon and no brackets is an
+/// unbracketed IPv6 literal, which has no port to strip.
 fn without_port(host: &str) -> &str {
     if let Some(rest) = host.strip_prefix('[') {
         return match rest.find(']') {
             Some(end) => &host[..end + 2],
             None => host,
         };
+    }
+    if host.bytes().filter(|b| *b == b':').count() > 1 {
+        return host;
     }
     match host.rsplit_once(':') {
         Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => name,
@@ -135,8 +161,10 @@ mod tests {
         Inputs {
             draining: false,
             local_ready: true,
+            forwardable_leader: true,
             view_age_ms: Some(100),
             canary: CanaryResult::NotConfigured,
+            canary_age_ms: None,
         }
     }
 
@@ -147,18 +175,15 @@ mod tests {
             .map(|(_, value)| *value)
     }
 
-    fn store_headers(v: &Verdict) -> (Option<&'static str>, Option<&'static str>) {
-        (header(v, "cache-control"), header(v, "connection"))
-    }
-
     #[test]
-    fn a_ready_box_with_a_fresh_view_answers_ok() {
+    fn a_ready_box_answers_ok_with_only_the_store_headers() {
         let v = verdict(&healthy(), 10_000);
         assert_eq!(v.status, 200);
         assert_eq!(v.body, "ok");
-        assert_eq!(store_headers(&v), (Some("no-store"), Some("close")));
-        assert_eq!(header(&v, "sb-health"), None);
-        assert_eq!(header(&v, "sb-draining"), None);
+        assert_eq!(
+            v.headers,
+            vec![("cache-control", "no-store"), ("connection", "close")]
+        );
     }
 
     #[test]
@@ -166,61 +191,47 @@ mod tests {
         let inputs = Inputs {
             draining: true,
             local_ready: false,
+            forwardable_leader: false,
             view_age_ms: None,
             canary: CanaryResult::TimedOut,
+            canary_age_ms: Some(0),
         };
         let v = verdict(&inputs, 10_000);
         assert_eq!(v.status, 503);
         assert_eq!(v.body, "draining");
-        assert_eq!(header(&v, "sb-draining"), Some("1"));
-        assert_eq!(header(&v, "sb-health"), None);
-        assert_eq!(store_headers(&v), (Some("no-store"), Some("close")));
+        assert_eq!(
+            v.headers,
+            vec![
+                ("cache-control", "no-store"),
+                ("connection", "close"),
+                ("sb-draining", "1"),
+            ]
+        );
     }
 
     #[test]
-    fn a_not_ready_runtime_answers_503() {
+    fn not_ready_with_a_place_to_forward_answers_ok() {
         let inputs = Inputs {
             local_ready: false,
+            forwardable_leader: true,
+            ..healthy()
+        };
+        let v = verdict(&inputs, 10_000);
+        assert_eq!(v.status, 200);
+        assert_eq!(v.body, "ok");
+    }
+
+    #[test]
+    fn not_ready_with_nowhere_to_forward_answers_503() {
+        let inputs = Inputs {
+            local_ready: false,
+            forwardable_leader: false,
             ..healthy()
         };
         let v = verdict(&inputs, 10_000);
         assert_eq!(v.status, 503);
         assert_eq!(v.body, "not ready");
-        assert_eq!(header(&v, "sb-health"), Some("not-ready"));
         assert_eq!(header(&v, "sb-draining"), None);
-        assert_eq!(store_headers(&v), (Some("no-store"), Some("close")));
-    }
-
-    #[test]
-    fn a_missing_view_is_stale() {
-        let inputs = Inputs {
-            view_age_ms: None,
-            ..healthy()
-        };
-        let v = verdict(&inputs, 10_000);
-        assert_eq!(v.status, 503);
-        assert_eq!(v.body, "stale view");
-        assert_eq!(header(&v, "sb-health"), Some("stale-view"));
-        assert_eq!(store_headers(&v), (Some("no-store"), Some("close")));
-    }
-
-    #[test]
-    fn an_old_view_is_stale_and_one_at_the_limit_is_not() {
-        let old = Inputs {
-            view_age_ms: Some(10_001),
-            ..healthy()
-        };
-        assert_eq!(verdict(&old, 10_000).status, 503);
-        assert_eq!(
-            header(&verdict(&old, 10_000), "sb-health"),
-            Some("stale-view")
-        );
-
-        let at_limit = Inputs {
-            view_age_ms: Some(10_000),
-            ..healthy()
-        };
-        assert_eq!(verdict(&at_limit, 10_000).status, 200);
     }
 
     #[test]
@@ -229,67 +240,143 @@ mod tests {
             canary: CanaryResult::Failed {
                 reason: "connect refused".to_string(),
             },
+            canary_age_ms: Some(1),
             ..healthy()
         };
         let v = verdict(&inputs, 10_000);
         assert_eq!(v.status, 503);
         assert_eq!(v.body, "canary failed");
-        assert_eq!(header(&v, "sb-health"), Some("canary"));
-        assert_eq!(store_headers(&v), (Some("no-store"), Some("close")));
     }
 
     #[test]
     fn a_timed_out_canary_answers_503() {
         let inputs = Inputs {
             canary: CanaryResult::TimedOut,
+            canary_age_ms: Some(1),
             ..healthy()
         };
-        let v = verdict(&inputs, 10_000);
-        assert_eq!(v.status, 503);
-        assert_eq!(header(&v, "sb-health"), Some("canary"));
+        assert_eq!(verdict(&inputs, 10_000).status, 503);
     }
 
     #[test]
-    fn an_answering_canary_and_an_absent_one_both_count_as_ok() {
-        let answering = Inputs {
+    fn a_recent_canary_ok_answers_ok() {
+        let inputs = Inputs {
             canary: CanaryResult::Ok { ms: 3 },
+            canary_age_ms: Some(10_000),
             ..healthy()
         };
-        assert_eq!(verdict(&answering, 10_000).status, 200);
-        assert_eq!(verdict(&healthy(), 10_000).status, 200);
+        assert_eq!(verdict(&inputs, 10_000).status, 200);
     }
 
     #[test]
-    fn the_order_is_draining_then_ready_then_view_then_canary() {
-        // A stale view hides a broken canary: the view is reported first.
-        let stale_and_broken = Inputs {
-            view_age_ms: Some(60_000),
-            canary: CanaryResult::TimedOut,
+    fn an_old_canary_ok_counts_as_failed() {
+        let old = Inputs {
+            canary: CanaryResult::Ok { ms: 3 },
+            canary_age_ms: Some(10_001),
             ..healthy()
         };
-        let v = verdict(&stale_and_broken, 10_000);
-        assert_eq!(header(&v, "sb-health"), Some("stale-view"));
+        let v = verdict(&old, 10_000);
+        assert_eq!(v.status, 503);
+        assert_eq!(v.body, "canary failed");
 
-        // A runtime that is not ready hides the stale view and the canary too.
-        let not_ready = Inputs {
-            local_ready: false,
+        // At the limit it is still recent; above it, it is not.
+        let at_limit = Inputs {
+            canary: CanaryResult::Ok { ms: 3 },
+            canary_age_ms: Some(10_000),
+            ..healthy()
+        };
+        assert_eq!(verdict(&at_limit, 10_000).status, 200);
+    }
+
+    #[test]
+    fn a_canary_result_with_no_age_counts_as_failed() {
+        let inputs = Inputs {
+            canary: CanaryResult::Ok { ms: 3 },
+            canary_age_ms: None,
+            ..healthy()
+        };
+        assert_eq!(verdict(&inputs, 10_000).status, 503);
+    }
+
+    #[test]
+    fn an_absent_canary_counts_as_ok() {
+        let v = verdict(&healthy(), 10_000);
+        assert_eq!(v.status, 200);
+        assert_eq!(header(&v, "sb-draining"), None);
+    }
+
+    #[test]
+    fn the_view_age_is_not_part_of_the_answer() {
+        let missing = Inputs {
             view_age_ms: None,
-            canary: CanaryResult::TimedOut,
             ..healthy()
         };
-        let v = verdict(&not_ready, 10_000);
-        assert_eq!(header(&v, "sb-health"), Some("not-ready"));
+        assert_eq!(verdict(&missing, 10_000).status, 200);
 
-        // Draining hides all of them.
+        let old = Inputs {
+            view_age_ms: Some(600_000),
+            ..healthy()
+        };
+        assert_eq!(verdict(&old, 10_000).status, 200);
+    }
+
+    #[test]
+    fn not_ready_hides_the_canary_and_draining_hides_both() {
+        let not_ready_and_no_canary = Inputs {
+            local_ready: false,
+            forwardable_leader: false,
+            canary: CanaryResult::TimedOut,
+            canary_age_ms: Some(0),
+            ..healthy()
+        };
+        let v = verdict(&not_ready_and_no_canary, 10_000);
+        assert_eq!(v.body, "not ready");
+
         let draining = Inputs {
             draining: true,
             local_ready: false,
-            view_age_ms: None,
+            forwardable_leader: false,
             canary: CanaryResult::TimedOut,
+            canary_age_ms: Some(0),
+            ..healthy()
         };
         let v = verdict(&draining, 10_000);
-        assert_eq!(header(&v, "sb-draining"), Some("1"));
-        assert_eq!(header(&v, "sb-health"), None);
+        assert_eq!(v.body, "draining");
+    }
+
+    #[test]
+    fn every_answer_closes_the_connection_and_is_never_stored() {
+        let cases = [
+            healthy(),
+            Inputs {
+                draining: true,
+                ..healthy()
+            },
+            Inputs {
+                local_ready: false,
+                forwardable_leader: false,
+                ..healthy()
+            },
+            Inputs {
+                canary: CanaryResult::TimedOut,
+                canary_age_ms: Some(0),
+                ..healthy()
+            },
+        ];
+        for inputs in cases {
+            let v = verdict(&inputs, 10_000);
+            assert_eq!(header(&v, "cache-control"), Some("no-store"));
+            assert_eq!(header(&v, "connection"), Some("close"));
+            // `sb-health` is not part of the contract.
+            assert_eq!(header(&v, "sb-health"), None);
+        }
+    }
+
+    #[test]
+    fn an_age_never_wraps_when_the_timestamp_is_in_the_future() {
+        assert_eq!(age_ms(1_000_000, 2_000_000), 0);
+        assert_eq!(age_ms(2_000_000, 1_000_000), 1_000_000);
+        assert_eq!(age_ms(1_500, 1_500), 0);
     }
 
     #[tokio::test]
@@ -349,6 +436,21 @@ mod tests {
             "box.probe.test:443"
         ));
         assert!(is_probe_request("[::1]:8080", "/healthz", "[::1]"));
+    }
+
+    #[test]
+    fn an_unbracketed_ipv6_host_keeps_its_last_group() {
+        // More than one colon and no brackets: an IPv6 literal, not host:port.
+        assert!(is_probe_request("2001:db8::2", "/healthz", "2001:db8::2"));
+        assert!(!is_probe_request("2001:db8::2", "/healthz", "2001:db8::1"));
+    }
+
+    #[test]
+    fn no_probe_host_means_no_probe() {
+        assert!(!is_probe_request("", "/healthz", ""));
+        assert!(!is_probe_request(":8080", "/healthz", ""));
+        assert!(!is_probe_request("box.probe.test", "/healthz", ""));
+        assert!(!is_probe_request("", "/healthz", "box.probe.test"));
     }
 
     #[test]
